@@ -16,6 +16,8 @@ let jurnalRows: any[] = [];
 let listGaleri: any[] = [];
 let daftarBrosurAdmin: any[] = [];
 let daftarUsers: any[] = [];
+let fasilitasRows: any[] = [];
+
 
 const db = env.database_campuses || env.database_kampus;
 
@@ -351,6 +353,41 @@ if (request.method === "POST") {
       }
     }
 
+
+     // 9. Tambah Sarana & Fasilitas Kampus (Khusus Admin)
+    if (formType === "tambah_fasilitas" && isAdmin) {
+      const namaF = formData.get("nama_fasilitas")?.toString().trim();
+      const katF = formData.get("kategori_fasilitas")?.toString().trim() || "Sarana Kampus";
+      const deskF = formData.get("deskripsi_fasilitas")?.toString().trim() || "";
+      const fileF = formData.get("gambar_fasilitas") as File;
+
+      let urlF = "";
+      if (fileF && fileF.size > 0) {
+        if (fileF.size > 750 * 1024) throw new Error("Ukuran foto fasilitas maksimal 750 KB.");
+        const buf = await fileF.arrayBuffer();
+        urlF = `data:${fileF.type || 'image/jpeg'};base64,${Buffer.from(buf).toString('base64')}`;
+      }
+
+      if (namaF && deskF) {
+        await db.prepare("INSERT INTO daftar_fasilitas (nama, kategori, deskripsi, gambar) VALUES (?, ?, ?, ?)")
+                .bind(namaF, katF, deskF, urlF).run();
+        statusPesan = "🏫 Sarana & Fasilitas baru berhasil ditambahkan!";
+        tipePesan = "sukses";
+      }
+    }
+
+    // 10. Hapus Sarana & Fasilitas Kampus (Khusus Admin)
+    if (formType === "hapus_fasilitas" && isAdmin) {
+      const idF = formData.get("id_fasilitas")?.toString();
+      if (idF) {
+        await db.prepare("DELETE FROM daftar_fasilitas WHERE id = ?").bind(parseInt(idF)).run();
+        statusPesan = "🗑️ Item fasilitas berhasil dihapus!";
+        tipePesan = "sukses";
+      }
+    }
+
+    
+
   } catch (error: any) {
     statusPesan = `❌ Database Action Failed: ${error.message}`;
     tipePesan = "gagal";
@@ -383,6 +420,10 @@ if (db) {
 
       const fetchUsers = await db.prepare("SELECT id, nama, username, role FROM users ORDER BY id ASC").all();
       daftarUsers = fetchUsers.results || [];
+
+      const fetchFasilitas = await db.prepare("SELECT * FROM daftar_fasilitas ORDER BY id ASC").all();
+      fasilitasRows = fetchFasilitas.results || [];
+
     }
   } catch (err: any) {
     console.error("Gagal membaca baris database:", err.message);
@@ -417,6 +458,7 @@ if (db) {
 
         {isAdmin && (
           <>
+            <a href="#section-fasilitas" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">🏫 Fasilitas</a>
             <a href="/admin/kurikulum" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📚 Kurikulum</a>
             <a href="#section-download" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📦 Unduhan</a>
             <a href="#section-gallery" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">🖼️ Galeri</a>
@@ -618,7 +660,7 @@ if (db) {
           </table>
         </div>
 
-                <!-- KARTU DOKUMEN UNDUHAN (FORM + TABEL MENYATU) -->
+        <!-- KARTU DOKUMEN UNDUHAN (FORM + TABEL MENYATU) -->
         <div id="section-download" style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; display: flex; flex-direction: column; gap: 18px;">
           <h3 style="margin: 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">📦 Manage Downloadable Documents Assets</h3>
 
@@ -716,6 +758,59 @@ if (db) {
             </table>
           </div>
         </div>
+
+        <!-- FASILITAS KAMPUS (FORM + TABEL MENYATU) -->
+        <div id="section-fasilitas" style="background-color: #ffffff; padding: 24px; border-radius: 14px; border: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 16px;">
+          <h3 style="margin: 0; font-size: 1.1rem; color: #0f172a; font-weight: 700;">🏫 Manage Sarana & Fasilitas Kampus</h3>
+          <div style="background-color: #f8fafc; padding: 18px; border-radius: 10px; border: 1px solid #e2e8f0;">
+            <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: flex; flex-direction: column; gap: 10px;">
+              <input type="hidden" name="form_type" value="tambah_fasilitas" />
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px;">
+                <input type="text" name="nama_fasilitas" placeholder="Nama Fasilitas (e.g. Aula Serbaguna)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff;" />
+                <input type="text" name="kategori_fasilitas" placeholder="Kategori (e.g. Infrastruktur Utama)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff;" />
+              </div>
+              <textarea name="deskripsi_fasilitas" rows="2" placeholder="Deskripsi singkat fasilitas kampus..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-family: inherit; background: #fff;"></textarea>
+              <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+                <input type="file" name="gambar_fasilitas" accept="image/*" style="flex: 1; padding: 8px; border: 1px dashed #cbd5e1; border-radius: 6px; background: #fff; font-size: 0.82rem;" />
+                <button type="submit" style="padding: 10px 20px; background-color: #0d9488; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">+ Tambah Fasilitas</button>
+              </div>
+            </form>
+          </div>
+          <div style="overflow-x: auto;">
+            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem;">
+              <thead>
+                <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
+                  <th style="padding: 10px;">Foto / Ikon</th>
+                  <th style="padding: 10px;">Nama Fasilitas</th>
+                  <th style="padding: 10px;">Kategori</th>
+                  <th style="padding: 10px; text-align: center; width: 90px;">Aksi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fasilitasRows.map((fas) => (
+                  <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <td style="padding: 10px;">
+                      {fas.gambar ? <img src={fas.gambar} style="width: 56px; height: 42px; object-fit: cover; border-radius: 4px;" alt="" /> : <span style="font-size: 1.4rem;">🏫</span>}
+                    </td>
+                    <td style="padding: 10px;">
+                      <div style="font-weight: 700; color: #0f172a;">{fas.nama}</div>
+                      <div style="font-size: 0.78rem; color: #64748b;">{fas.deskripsi}</div>
+                    </td>
+                    <td style="padding: 10px;"><span style="background: #f1f5f9; padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 700;">{fas.kategori}</span></td>
+                    <td style="padding: 10px; text-align: center;">
+                      <form method="POST" style="margin: 0;">
+                        <input type="hidden" name="form_type" value="hapus_fasilitas" />
+                        <input type="hidden" name="id_fasilitas" value={fas.id} />
+                        <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
 
         <!-- BROSUR PMB -->
         <div id="section-brosur" style="background-color: #ffffff; padding: 24px; border-radius: 14px; border: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 14px;">
