@@ -1,5 +1,5 @@
 ---
-// src/pages/admin/dashboard.astro - LOGIKA BACKEND CMS SATU PINTU (CLEAN WORKSPACE)
+// src/pages/admin/dashboard.astro - LOGIKA BACKEND CMS SATU PINTU (MULTI-ROLE ADMIN & DOSEN)
 import Layout from '../../layouts/Layout.astro';
 import { env } from 'cloudflare:workers';
 
@@ -14,23 +14,56 @@ let pengumumanRows: any[] = [];
 let unduhanRows: any[] = [];
 let jurnalRows: any[] = [];
 let listGaleri: any[] = [];
-let daftarPengumuman: any[] = [];
 let daftarBrosurAdmin: any[] = [];
+let daftarUsers: any[] = [];
 
 const db = env.database_campuses || env.database_kampus;
 
-// 🔐 SECURITY GATE: VALIDASI COOKIE ADMIN
+// 🔐 SECURITY GATE: VALIDASI COOKIE & BACA ROLE PENGGUNA (ADMIN / DOSEN)
 const tokenSesi = Astro.cookies.get("admin_session")?.value;
 const sessionKV = env.SESSION;
-let adminTervalidasi = false;
+let currentUser: { userId: number; nama: string; role: string } | null = null;
 
-if (db) {
+if (tokenSesi && sessionKV) {
+  const dataSesi = await sessionKV.get(tokenSesi);
+  if (dataSesi) {
+    try {
+      const parsed = JSON.parse(dataSesi);
+      currentUser = {
+        userId: parsed.userId || 1,
+        nama: parsed.nama || parsed.user || "Administrator Kampus",
+        role: parsed.role || "admin"
+      };
+    } catch {
+      currentUser = { userId: 1, nama: "Administrator Kampus", role: "admin" };
+    }
+  }
+}
+
+if (!currentUser) {
+  return Astro.redirect("/admin");
+}
+
+const isAdmin = currentUser.role === "admin";
+let auditLogs: any[] = [];
+
+async function catatLog(aksi: string, modul: string, judul: string, isiTeks: string = "") {
+  if (!db || !currentUser) return;
+  const waktuWIB = new Date().toLocaleString('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit'
+  }) + " WIB";
+  await db.prepare(
+    "INSERT INTO audit_logs (pelaku, role, aksi, modul, judul, isi_teks, waktu) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).bind(currentUser.nama, currentUser.role, aksi, modul, judul, isiTeks, waktuWIB).run();
+}
+
+
+if (db && isAdmin) {
   try {
-    // 🟢 SENSOR MONITORING ADMIN: Ambil murni 1 data teranyar dari database untuk ditampilkan di dashboard bapak!
     const queryBrosurAdmin = await db.prepare("SELECT * FROM konfigurasi_brosur ORDER BY id DESC LIMIT 1;").first();
     infoBrosur = queryBrosurAdmin || null;
-    
-    // Suapkan ke dalam array biar Tabel Kelola bawah Abang langsung mekar sinkron terisi!
     if (queryBrosurAdmin) {
       daftarBrosurAdmin = [queryBrosurAdmin];
     }
@@ -39,30 +72,138 @@ if (db) {
   }
 }
 
-if (tokenSesi && sessionKV) {
-  const dataSesi = await sessionKV.get(tokenSesi);
-  if (dataSesi) {
-    adminTervalidasi = true;
-  }
-}
-
-if (!adminTervalidasi) {
-  return Astro.redirect("/admin");
-}
-
 // 🏛️ MAIN FORM ACTIONS HANDLER (POST REQUEST)
 if (request.method === "POST") {
   try {
     if (!db) throw new Error("Koneksi database_kampus tidak ditemukan.");
     
     const formData = await request.formData();
-    // Gunakan form_type sebagai satu-satunya penentu aksi formulir
     const formType = formData.get("form_type")?.toString();
 
+    // 🚪 LOGOUT AKUN
+    if (formType === "logout_akun") {
+      if (tokenSesi && sessionKV) {
+        await sessionKV.delete(tokenSesi);
+      }
+      Astro.cookies.delete("admin_session", { path: "/" });
+      return Astro.redirect("/admin");
+    }
+
+    // 👥 KELOMPOK 0: MANAJEMEN AKUN DOSEN (KHUSUS ADMIN)
+    if (formType === "tambah_user" && isAdmin) {
+      const namaUser = formData.get("nama_user")?.toString().trim();
+      const usernameUser = formData.get("username_user")?.toString().trim();
+      const passwordUser = formData.get("password_user")?.toString().trim();
+      const roleUser = formData.get("role_user")?.toString() || "dosen";
+
+      if (namaUser && usernameUser && passwordUser) {
+        await db.prepare("INSERT INTO users (nama, username, password, role) VALUES (?, ?, ?, ?)")
+                .bind(namaUser, usernameUser, passwordUser, roleUser)
+                .run();
+        statusPesan = `✅ Akun ${roleUser.toUpperCase()} atas nama "${namaUser}" berhasil dibuat!`;
+        tipePesan = "sukses";
+      }
+    }
+
+    if (formType === "hapus_user" && isAdmin) {
+      const idUserHapus = formData.get("id_user")?.toString();
+      if (idUserHapus && parseInt(idUserHapus) !== 1) {
+        await db.prepare("DELETE FROM users WHERE id = ?").bind(parseInt(idUserHapus)).run();
+        statusPesan = "🗑️ Akun pengguna berhasil dihapus!";
+        tipePesan = "sukses";
+      } else {
+        statusPesan = "⛔ Akun Super Admin utama tidak dapat dihapus.";
+        tipePesan = "gagal";
+      }
+    }
+
     // ========================================================
-    // 📸 KELOMPOK 1: MANAJEMEN UPLOAD BINARY FILE GALERI FOTO
+    // 📝 KELOMPOK 1: BERITA & PENGUMUMAN (ADMIN & DOSEN)
     // ========================================================
-    if (formType === "upload_file_galeri") {
+
+    // 1. Tambah Pengumuman / Berita (Judul + Isi + Tanggal & Jam WIB + 1 Foto Utama + Penulis)
+    if (formType === "tambah_pengumuman") {
+      const judul = formData.get("judul_pengumuman")?.toString().trim();
+      const tipe = formData.get("tipe_pengumuman")?.toString();
+      const tanggalInput = formData.get("tanggal_pengumuman")?.toString();
+      const isi = formData.get("isi_pengumuman")?.toString().trim() || "";
+      const berkasGambar = formData.get("gambar_pengumuman") as File;
+
+      let urlGambar = "";
+      if (berkasGambar && berkasGambar.size > 0) {
+        if (berkasGambar.size > 750 * 1024) {
+          throw new Error("Ukuran foto berita maksimal 750 KB.");
+        }
+        const bufferGambar = await berkasGambar.arrayBuffer();
+        urlGambar = `data:${berkasGambar.type || 'image/jpeg'};base64,${Buffer.from(bufferGambar).toString('base64')}`;
+      }
+
+      const now = new Date();
+      let tanggalFormat = now.toLocaleDateString('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        day: '2-digit',
+        month: 'long',
+        year: 'numeric'
+      });
+
+      if (tanggalInput) {
+        const [tahun, bulan, hari] = tanggalInput.split('-');
+        tanggalFormat = new Date(Number(tahun), Number(bulan) - 1, Number(hari)).toLocaleDateString('id-ID', {
+          day: '2-digit',
+          month: 'long',
+          year: 'numeric'
+        });
+      }
+
+      const jamWIB = now.toLocaleTimeString('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+
+      const tanggalLengkap = `${tanggalFormat} • ${jamWIB} WIB`;
+
+      if (judul && tipe) {
+        await db.prepare(
+          "INSERT INTO daftar_pengumuman (judul, tanggal, tipe, isi, user_id, penulis, gambar) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).bind(judul, tanggalLengkap, tipe, isi, currentUser.userId, currentUser.nama, urlGambar).run();
+
+        statusPesan = "🚀 Berita / Pengumuman berhasil diterbitkan!";
+        await catatLog("PUBLISH", "Berita & Pengumuman", judul, isi);
+        tipePesan = "sukses";
+      }
+    }
+
+    // 2. Hapus Pengumuman / Berita (DIKUNCI HANYA PEMILIK ATAU ADMIN)
+    if (formType === "hapus_pengumuman") {
+      const idHapus = formData.get("id_pengumuman")?.toString();
+      if (idHapus) {
+        const targetBerita: any = await db.prepare("SELECT judul, isi FROM daftar_pengumuman WHERE id = ?").bind(parseInt(idHapus)).first();
+        if (isAdmin) {
+          await db.prepare("DELETE FROM daftar_pengumuman WHERE id = ?").bind(parseInt(idHapus)).run();
+          statusPesan = "🗑️ Berita/Pengumuman berhasil dihapus oleh Admin!";
+          if (targetBerita) await catatLog("DELETE", "Berita & Pengumuman", targetBerita.judul, targetBerita.isi || "");
+          tipePesan = "sukses";
+        } else {
+          const hasilHapus = await db.prepare("DELETE FROM daftar_pengumuman WHERE id = ? AND user_id = ?")
+                                     .bind(parseInt(idHapus), currentUser.userId)
+                                     .run();
+          if (hasilHapus.meta.changes > 0) {
+            statusPesan = "🗑️ Berita Anda berhasil dihapus!";
+            if (targetBerita) await catatLog("DELETE", "Berita & Pengumuman", targetBerita.judul, targetBerita.isi || "");
+            tipePesan = "sukses";
+          } else {
+            statusPesan = "⛔ Akses ditolak! Anda hanya dapat menghapus berita yang Anda buat sendiri.";
+            tipePesan = "gagal";
+          }
+        }
+      }
+    }
+
+    // ========================================================
+    // 📸 KELOMPOK 2: MANAJEMEN GALERI FOTO (KHUSUS ADMIN)
+    // ========================================================
+    if (formType === "upload_file_galeri" && isAdmin) {
       const berkasFoto = formData.get("berkas_foto") as File;
       const deskripsiFoto = formData.get("deskripsi_foto")?.toString();
 
@@ -73,13 +214,12 @@ if (request.method === "POST") {
         const directUrlData = `data:${mimeType};base64,${base64Data}`;
 
         await db.prepare("INSERT INTO galeri_foto (url, deskripsi) VALUES (?, ?)").bind(directUrlData, deskripsiFoto).run();
-        statusPesan = "🚀 Berkas foto asli sukses diunggah langsung ke database D1 lokal!";
+        statusPesan = "🚀 Berkas foto asli sukses diunggah langsung ke database D1!";
         tipePesan = "sukses";
       }
     }
 
-    // Aksi hapus galeri foto
-    if (formType === "hapus_galeri") {
+    if (formType === "hapus_galeri" && isAdmin) {
       const hapusFotoId = formData.get("hapus_foto_id")?.toString();
       if (hapusFotoId) {
         await db.prepare("DELETE FROM galeri_foto WHERE id = ?").bind(parseInt(hapusFotoId)).run();
@@ -89,56 +229,30 @@ if (request.method === "POST") {
     }
 
     // ========================================================
-    // 📝 KELOMPOK 2: MANAJEMEN DATA LAMA (PENGUMUMAN, UNDUHAN, JURNAL)
+    // 📦 KELOMPOK 3: UNDUHAN, JURNAL & BROSUR PMB
     // ========================================================
 
-    // 1. Tambah Pengumuman
-    if (formType === "tambah_pengumuman") {
-      const judul = formData.get("judul_pengumuman")?.toString();
-      const tipe = formData.get("tipe_pengumuman")?.toString();
-      if (judul && tipe) {
-        await db.prepare("INSERT INTO daftar_pengumuman (judul, tanggal, tipe) VALUES (?, '07 Juni 2026', ?)").bind(judul, tipe).run();
-        statusPesan = "🚀 New Announcement published successfully!";
-        tipePesan = "sukses";
-      }
-    }
-
-    // 2. Hapus Pengumuman
-    if (formType === "hapus_pengumuman") {
-      const idHapus = formData.get("id_pengumuman")?.toString();
-      if (idHapus) {
-        await db.prepare("DELETE FROM daftar_pengumuman WHERE id = ?").bind(idHapus).run();
-        statusPesan = "Announcement record deleted successfully!";
-        tipePesan = "sukses";
-      }
-    }
-
-    // 3. Tambah Unduhan Dokumen (UPGRADE TOTAL: BISA UPLOAD FILE ASLI BINARY)
-    if (formType === "tambah_unduhan") {
+    // 3. Tambah Unduhan Dokumen (Khusus Admin)
+    if (formType === "tambah_unduhan" && isAdmin) {
       const nama = formData.get("nama_file")?.toString();
       const kat = formData.get("kategori_file")?.toString();
       const fmt = formData.get("format_file")?.toString();
       const size = formData.get("ukuran_file")?.toString();
-      // Ambil berkas file biner (.pdf/.docx) asli dari browser
       const berkasFile = formData.get("berkas_file") as File;
 
       if (nama && kat && fmt && size && berkasFile && berkasFile.size > 0) {
-        // 🟢 SURAT AKTA KELAHIRAN MIMETYPE RESMI: Sesuai dengan nama variabel berkasFile milik Abang!
         const mimeType = berkasFile.type || "application/pdf";
-
         const buffer = Buffer.from(await berkasFile.arrayBuffer());
-        // 🧠 Variabel directUrlData bapak sekarang otomatis membaca mimeType dinamis dengan aman!
         const directUrlData = `data:${mimeType};base64,${buffer.toString("base64")}`;
 
         await db.prepare("INSERT INTO daftar_unduhan (nama, kategori, format, ukuran, download_url) VALUES (?, ?, ?, ?, ?)").bind(nama, kat, fmt, size, directUrlData).run();
-        statusPesan = "📂 Berkas dokumen kampus sukses diunggah langsung ke database D1 lokal!";
+        statusPesan = "📂 Berkas dokumen kampus sukses diunggah ke database D1!";
         tipePesan = "sukses";
       }
     }
 
-
-    // 4. Hapus Unduhan Dokumen
-    if (formType === "hapus_unduhan") {
+    // 4. Hapus Unduhan Dokumen (Khusus Admin)
+    if (formType === "hapus_unduhan" && isAdmin) {
       const idHapus = formData.get("id_unduhan")?.toString();
       if (idHapus) {
         await db.prepare("DELETE FROM daftar_unduhan WHERE id = ?").bind(idHapus).run();
@@ -147,199 +261,178 @@ if (request.method === "POST") {
       }
     }
 
-    // 5. Tambah Index Jurnal Ilmiah
+        // 5. Tambah Index Jurnal Ilmiah (Admin & Dosen)
     if (formType === "tambah_jurnal") {
       const judul = formData.get("judul_jurnal")?.toString();
-      const penulis = formData.get("penulis_jurnal")?.toString();
-      const vol = formData.get("volume_jurnal")?.toString();    // 🌟 SUDAH FIX JADI 'vol'
+      const penulis = formData.get("penulis_jurnal")?.toString() || currentUser.nama;
+      const vol = formData.get("volume_jurnal")?.toString();
       const status = formData.get("status_jurnal")?.toString();
-      const pdf_url = formData.get("url_jurnal")?.toString();   // 🌟 SUDAH FIX JADI 'pdf_url'
+      const pdf_url = formData.get("url_jurnal")?.toString();
       
       if (judul && penulis && vol && status && pdf_url) {
-        await db.prepare("INSERT INTO daftar_jurnal (judul, penulis, vol, status, pdf_url) VALUES (?, ?, ?, ?, ?)")
-                .bind(judul, penulis, vol, status, pdf_url).run();
-                
+        await db.prepare("INSERT INTO daftar_jurnal (judul, penulis, vol, status, pdf_url, user_id) VALUES (?, ?, ?, ?, ?, ?)")
+                .bind(judul, penulis, vol, status, pdf_url, currentUser.userId).run();
         statusPesan = "📚 Research journal record indexed successfully to university database!";
+        await catatLog("PUBLISH", "E-Journal", judul, `Penulis: ${penulis} | ${vol} | ${status}`);
         tipePesan = "sukses";
       }
     }
 
-
-    // 6. Hapus Index Jurnal Ilmiah
+    // 6. Hapus Index Jurnal Ilmiah (Hanya Pemilik atau Admin)
     if (formType === "hapus_jurnal") {
       const idHapus = formData.get("id_jurnal")?.toString();
       if (idHapus) {
-        await db.prepare("DELETE FROM daftar_jurnal WHERE id = ?").bind(parseInt(idHapus)).run();
-        statusPesan = "Journal index entry removed successfully!";
-        tipePesan = "sukses";
+        const targetJurnal: any = await db.prepare("SELECT judul, penulis, vol FROM daftar_jurnal WHERE id = ?").bind(parseInt(idHapus)).first();
+        if (isAdmin) {
+          await db.prepare("DELETE FROM daftar_jurnal WHERE id = ?").bind(parseInt(idHapus)).run();
+          statusPesan = "🗑️ Journal index entry removed by Admin!";
+          if (targetJurnal) await catatLog("DELETE", "E-Journal", targetJurnal.judul, `Penulis: ${targetJurnal.penulis} | ${targetJurnal.vol}`);
+
+          tipePesan = "sukses";
+        } else {
+          const res = await db.prepare("DELETE FROM daftar_jurnal WHERE id = ? AND user_id = ?")
+                              .bind(parseInt(idHapus), currentUser.userId).run();
+          if (res.meta.changes > 0) {
+            if (targetJurnal) await catatLog("DELETE", "E-Journal", targetJurnal.judul, `Penulis: ${targetJurnal.penulis} | ${targetJurnal.vol}`);
+            statusPesan = "🗑️ Jurnal Anda berhasil dihapus!";
+            tipePesan = "sukses";
+          } else {
+            statusPesan = "⛔ Akses ditolak! Anda hanya bisa menghapus jurnal milik sendiri.";
+            tipePesan = "gagal";
+          }
+      }
       }
     }
 
- 
-    // 7 Tambah Brosur
-    if (formType === "update_brosur_pmb") {
+
+    // 7. Tambah Brosur PMB (Khusus Admin)
+    if (formType === "update_brosur_pmb" && isAdmin) {
       const berkasUtama = formData.get("berkas_brosur_utama") as File;
       const labelBrosur = formData.get("label_brosur_pmb")?.toString();
 
       if (berkasUtama && berkasUtama.size > 0 && labelBrosur) {
-        
-        // 1. Ekstrak nama ekstensi file asli
         const namaFileAsli = berkasUtama.name;
         const ekstensiBersih = (namaFileAsli.split('.').pop() || 'PDF').toUpperCase();
-
-        // 2. Proses File Utama ke Base64 Data URL (Hanya lakukan ini SEKALI saja)
         const utamaBuffer = await berkasUtama.arrayBuffer();
         const utamaBase64 = Buffer.from(utamaBuffer).toString('base64');
         const urlFileUtama = `data:${berkasUtama.type || "application/octet-stream"};base64,${utamaBase64}`;
-
-        // 3. LOGIKA ANTI-DOUBLING: Isi kolom cover dengan teks referensi saja, bukan file biner!
-        let referensiCover = "";
-        if (ekstensiBersih === "PDF") {
-          referensiCover = "DEFAULT_PDF_TEMPLATE"; // Penanda untuk menggunakan gambar template PDF
-        } else {
-          referensiCover = "USE_PRIMARY_FILE"; // Penanda agar mengambil langsung dari kolom url_file
-        }
-
-        // 4. Kalkulasi ukuran kapasitas file otomatis
         const ukuranMB = `${(berkasUtama.size / (1024 * 1024)).toFixed(2)} MB`;
 
-        // 🟢 PIPELINE 1 (AUTOINCREMENT MULTI-ROW): Menyimpan data terus ke bawah sebagai rekor baru abadi!
         await db.prepare("INSERT INTO konfigurasi_brosur (label, url_file, url_cover, format, ukuran) VALUES (?, ?, ?, ?, ?)")
                 .bind(labelBrosur, urlFileUtama, "", ekstensiBersih, ukuranMB)
                 .run();
 
-        // 🟢 PIPELINE 2 (CHAINING SAKRAL): Salin otomatis rekornya ke gudang arsip massal halaman luar unduhan bapak!
         await db.prepare("INSERT INTO daftar_unduhan (nama, kategori, format, ukuran, download_url) VALUES (?, 'Brosur', ?, ?, ?)")
                 .bind(labelBrosur, ekstensiBersih, ukuranMB, urlFileUtama)
                 .run();
 
         statusPesan = "✔ Sukses! Brosur Baru resmi ditambahkan ke dalam database sistem.";
         tipePesan = "sukses";
-
       }
     }
 
-    // =========================================================================
-    // 🗑️ BROSUR KABEL BACKEND BARU: EKSEKUSI HAPUS / RESET ASSET BROSUR UTAMA (D1)
-    // =========================================================================
-    if (formType === "hapus_brosur_pmb") {
+    // 8. Hapus Brosur PMB (Khusus Admin)
+    if (formType === "hapus_brosur_pmb" && isAdmin) {
       const idBrosur = formData.get("id_brosur")?.toString();
-      
       if (idBrosur && db) {
         try {
           const dataBrosurLama = await db.prepare("SELECT label FROM konfigurasi_brosur WHERE id = ?;").bind(idBrosur).first();
-
-          if (dataBrosurLama && dataBrosurLama.label){
-            const potonganJudul = dataBrosurLama.label.substring(0, 20);
+          if (dataBrosurLama && dataBrosurLama.label) {
+            const potonganJudul = (dataBrosurLama.label as string).substring(0, 20);
             const kataKunciParsial = "%" + potonganJudul + "%";
             await db.prepare("DELETE FROM daftar_unduhan WHERE nama LIKE ? AND (kategori LIKE 'brosur' OR kategori LIKE 'BROSUR');").bind(kataKunciParsial).run();
           }
-
-        // Hapus rekor data brosur berdasarkan ID dari kamar database D1
-        await db.prepare("DELETE FROM konfigurasi_brosur WHERE id = ?").bind(idBrosur).run();
-        statusPesan = "🗑️ Brochure removed successfully!";
-        tipePesan = "sukses";
-        
-        }
-        catch(errInner){
+          await db.prepare("DELETE FROM konfigurasi_brosur WHERE id = ?").bind(idBrosur).run();
+          statusPesan = "🗑️ Brochure removed successfully!";
+          tipePesan = "sukses";
+        } catch (errInner) {
           console.error("Gagal menjalankan cascade delete internal:", errInner);
         }
       }
     }
 
-
-//============= catch error ini milik global db. JADI JANGAN DI OTAK ATIK
   } catch (error: any) {
     statusPesan = `❌ Database Action Failed: ${error.message}`;
     tipePesan = "gagal";
   }
 }
 
-
 // ========================================================
 // 3. DYNAMIC READ FETCHES (TARIK DATA REKOR UNTUK RENDER TABEL)
 // ========================================================
-
-
 if (db) {
   try {
     const fetchP = await db.prepare("SELECT * FROM daftar_pengumuman ORDER BY id DESC").all();
     pengumumanRows = fetchP.results || [];
 
-    const fetchU = await db.prepare("SELECT * FROM daftar_unduhan WHERE kategori != 'Brosur' ORDER BY id DESC").all();
-    unduhanRows = fetchU.results || [];
-
-    const fetchG = await db.prepare("SELECT * FROM galeri_foto ORDER BY id DESC").all();
-    listGaleri = fetchG.results || [];
-
     const fetchJ = await db.prepare("SELECT * FROM daftar_jurnal ORDER BY id DESC").all();
     jurnalRows = fetchJ.results || [];
 
-    // 🌟 KABEL UTAMA: Tarik data berkas dari D1, lalu suapkan murni ke mangkok default atas!
-    const fetchBrosur = await db.prepare("SELECT * FROM konfigurasi_brosur ORDER BY id DESC").all();
-    daftarBrosurAdmin = fetchBrosur.results || [];
+    if (isAdmin) {
+      const fetchLogs = await db.prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50").all();
+      auditLogs = fetchLogs.results || [];
 
+      const fetchU = await db.prepare("SELECT * FROM daftar_unduhan WHERE kategori != 'Brosur' ORDER BY id DESC").all();
+      unduhanRows = fetchU.results || [];
 
+      const fetchG = await db.prepare("SELECT * FROM galeri_foto ORDER BY id DESC").all();
+      listGaleri = fetchG.results || [];
+
+      const fetchBrosur = await db.prepare("SELECT * FROM konfigurasi_brosur ORDER BY id DESC").all();
+      daftarBrosurAdmin = fetchBrosur.results || [];
+
+      const fetchUsers = await db.prepare("SELECT id, nama, username, role FROM users ORDER BY id ASC").all();
+      daftarUsers = fetchUsers.results || [];
+    }
   } catch (err: any) {
     console.error("Gagal membaca baris database:", err.message);
   }
 }
 ---
 
-
-<Layout title="Internal Admin Portal - STIT YA'MAL">
-  <main style="padding: 40px 20px; font-family: sans-serif; max-width: 1000px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px;">
+<Layout title={isAdmin ? "Internal Admin Portal - STIT YA'MAL" : "Portal Akademik Dosen - STIT YA'MAL"}>
+  <main style="padding: 40px 20px; font-family: sans-serif; max-width: 1000px; margin: 0 auto; display: flex; flex-direction: column; gap: 36px;">
     
-    <div style="text-align: center; margin-bottom: 10px;">
-      <h1 style="font-size: 2.2rem; color: #1e293b; font-weight: 800; margin: 0 0 6px 0;">Internal Admin Portal</h1>
-      <p style="color: #64748b; font-size: 0.95rem; margin: 0;">Safe Local Sandbox Workspace Environment. Manage your rows in real-time.</p>
-
-    {/* ========================================================================= */}
-    {/* 👑 THE GLOBAL HORIZONTAL ADMIN NAVIGATION RIBBON (UX COMPACT ANCHOR)     */}
-    {/* ========================================================================= */}
-    <nav style="background-color: #0f172a; padding: 6px 16px; border-radius: 10px; display: flex; align-items: center; gap: 4px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05); margin: 18px 0 14px 0; width: 100%; box-sizing: border-box; overflow-x: auto; white-space: nowrap;">
-      
-      {/* Brand Mini Status Indicator */}
-      <div style="display: flex; align-items: center; gap: 6px; padding-right: 14px; border-right: 1px solid #334155; margin-right: 10px;">
-        <span style="font-size: 1rem;">🛠️</span>
-        <span style="font-size: 0.72rem; font-weight: 800; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em;">Quick Jump:</span>
+    <div style="text-align: center; margin-bottom: 4px;">
+      <div style="display: inline-flex; align-items: center; gap: 8px; background-color: #f1f5f9; border: 1px solid #cbd5e1; padding: 6px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 700; color: #334155; margin-bottom: 12px;">
+        <span>{isAdmin ? "👑" : "👨‍🏫"}</span>
+        <span>{currentUser.nama}</span>
+        <span style={`padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; text-transform: uppercase; background-color: ${isAdmin ? '#dbeafe' : '#dcfce7'}; color: ${isAdmin ? '#1d4ed8' : '#15803d'};`}>
+          {currentUser.role}
+        </span>
       </div>
 
-      {/* Interactive Anchor Control Links (UX Fitts's Law Target Size) */}
-      <div style="display: flex; align-items: center; gap: 4px;">
-      <!-- 🚨 SELIPKAN TOMBOL KURIKULUM INI TEPAT DI BAWAH TOMBOL BROADCAST SEKARANG, CHIEF: -->
-        <a href="/admin/kurikulum" onmouseover="this.style.backgroundColor='#1e293b'; this.style.color='#f8fafc';" onmouseout="this.style.backgroundColor='transparent'; this.style.color='#94a3b8';" style="text-decoration: none; color: #94a3b8; padding: 8px 14px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;">
-          📚 Kelola Kurikulum
-        </a>
+      <h1 style="font-size: 2.1rem; color: #1e293b; font-weight: 800; margin: 0 0 6px 0;">
+        {isAdmin ? "Internal Admin Portal" : "Portal Publikasi Dosen"}
+      </h1>
+      <p style="color: #64748b; font-size: 0.95rem; margin: 0;">
+        {isAdmin 
+          ? "Kelola seluruh berita kampus, publikasi dosen, dokumen, dan akun pengguna." 
+          : "Terbitkan berita kegiatan workshop, seminar, pengabdian, dan publikasi ilmiah Anda."}
+      </p>
 
-        <a href="#section-broadcast" style="text-decoration: none; color: #f8fafc; background-color: #1e293b; padding: 8px 14px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;">
-          📢 Broadcast
-        </a>
-        
-        <a href="#section-download" onmouseover="this.style.backgroundColor='#1e293b'; this.style.color='#f8fafc';" onmouseout="this.style.backgroundColor='transparent'; this.style.color='#94a3b8';" style="text-decoration: none; color: #94a3b8; padding: 8px 14px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;">
-          📦 Registrasi Unduhan
-        </a>
-        
-        <a href="#section-journal" onmouseover="this.style.backgroundColor='#1e293b'; this.style.color='#f8fafc';" onmouseout="this.style.backgroundColor='transparent'; this.style.color='#94a3b8';" style="text-decoration: none; color: #94a3b8; padding: 8px 14px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;">
-          📖 Jurnal Akademik
-        </a>
-        
-        <a href="#section-gallery" onmouseover="this.style.backgroundColor='#1e293b'; this.style.color='#f8fafc';" onmouseout="this.style.backgroundColor='transparent'; this.style.color='#94a3b8';" style="text-decoration: none; color: #94a3b8; padding: 8px 14px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;">
-          🖼️ Galeri Foto
-        </a>
+      <nav style="background-color: #0f172a; padding: 6px 16px; border-radius: 10px; display: flex; align-items: center; gap: 6px; margin: 18px 0 0 0; overflow-x: auto; white-space: nowrap;">
+        <a href="#section-broadcast" style="text-decoration: none; color: #f8fafc; background-color: #1e293b; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📢 Berita</a>
+        <a href="#section-journal" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📖 Jurnal</a>
 
-        <a href="#section-brosur" onmouseover="this.style.backgroundColor='#1e293b'; this.style.color='#f8fafc';" onmouseout="this.style.backgroundColor='transparent'; this.style.color='#94a3b8';" style="text-decoration: none; color: #94a3b8; padding: 8px 14px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;">
-          📄 Brosur PMB
-        </a>
-    
-      </div>
+        {isAdmin && (
+          <>
+            <a href="/admin/kurikulum" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📚 Kurikulum</a>
+            <a href="#section-download" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📦 Unduhan</a>
+            <a href="#section-gallery" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">🖼️ Galeri</a>
+            <a href="#section-brosur" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">📄 Brosur</a>
+            <a href="#section-users" style="text-decoration: none; color: #94a3b8; padding: 8px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 700;">👥 Dosen</a>
+          </>
+        )}
 
-      {/* Right Edge Alignment: Action Escape Button */}
-      <a href="/" style="text-decoration: none; color: #f43f5e; margin-left: auto; padding: 8px 14px; border-radius: 6px; font-size: 0.75rem; font-weight: 800; display: inline-flex; align-items: center; gap: 4px; transition: background-color 0.15s;" onmouseover="this.style.backgroundColor='rgba(244,63,94,0.1)';" onmouseout="this.style.backgroundColor='transparent';">
-        🚪 Keluar Web ➔
-      </a>
-    </nav>
-
+        <div style="margin-left: auto; display: flex; align-items: center; gap: 8px;">
+          <a href="/" style="text-decoration: none; color: #38bdf8; padding: 8px 10px; font-size: 0.75rem; font-weight: 700;">🌐 Web</a>
+          <form method="POST" action="/admin/dashboard" style="margin: 0;">
+            <input type="hidden" name="form_type" value="logout_akun" />
+            <button type="submit" style="background: rgba(244,63,94,0.15); border: 1px solid rgba(244,63,94,0.3); color: #fb7185; padding: 6px 10px; border-radius: 6px; font-size: 0.75rem; font-weight: 800; cursor: pointer;">🚪 Logout</button>
+          </form>
+        </div>
+      </nav>
     </div>
 
     {statusPesan && (
@@ -351,97 +444,90 @@ if (db) {
       </div>
     )}
 
-        <!-- ==================== PART 2-A: THREE COMPREHENSIVE SUBMISSION FORMS ==================== -->
+    <!-- ==================== GRID 3 KARTU FORM INPUT ==================== -->
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px;">
       
-      <!-- CARD A: ANNOUNCEMENTS PUBLISHER -->
-      <div style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.01);">
-        <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">📢 Broadcast Announcement</h3>
+      <!-- CARD A: BERITA & PENGUMUMAN (ADMIN & DOSEN) -->
+      <div style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+        <h3 style="margin: 0 0 6px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">📢 Publikasi Berita & Pengumuman</h3>
+        <p style="margin: 0 0 14px 0; font-size: 0.8rem; color: #64748b;">
+          Penulis otomatis tercatat sebagai: <strong>{currentUser.nama}</strong>
+        </p>
+
         <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: flex; flex-direction: column; gap: 12px;">
           <input type="hidden" name="form_type" value="tambah_pengumuman" />
-          <input type="text" name="judul_pengumuman" placeholder="Headline text..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-          <select name="tipe_pengumuman" style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background-color: #fff;">
-            <option value="Akademik">Akademik</option>
-            <option value="Pengumuman">Pengumuman</option>
-            <option value="Beasiswa">Beasiswa</option>
-          </select>
-          <button type="submit" style="padding: 10px; background-color: #10b981; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">Publish Headline</button>
-        </form>
-      </div>
-
-      <!-- CARD B: Upload Unduhan-->
-      <div style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.02);">
-        <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">📁 Register Download Asset</h3>
-        <!-- 🌟 WAJIB MUTLAK: Sediakan enctype multipart/form-data agar browser bisa menyedot file binary -->
-        <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: flex; flex-direction: column; gap: 12px;">
-          <input type="hidden" name="form_type" value="tambah_unduhan" />
-          <input type="text" name="nama_file" placeholder="File Name (e.g. Formulir Skripsi)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
+          <input type="text" name="judul_pengumuman" placeholder="Judul berita atau pengumuman..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
           
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-            <select name="kategori_file" style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background-color: #fff;">
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+            <select name="tipe_pengumuman" style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background-color: #fff;">
+              <option value="Berita Kampus">Berita Kampus</option>
+              <option value="Kegiatan Dosen">Kegiatan Dosen</option>
               <option value="Akademik">Akademik</option>
-              <option value="Skripsi">Skripsi</option>
-              <option value="Panduan">Panduan</option>
+              <option value="Pengumuman">Pengumuman</option>
               <option value="Beasiswa">Beasiswa</option>
             </select>
-            <input type="text" name="format_file" placeholder="Format (PDF, DOCX)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-          </div>
-         
-          <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 10px;">
-            <input type="text" name="ukuran_file" placeholder="Size (e.g. 1.2 MB)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-            <input type="file" name="berkas_file" accept=".pdf,.doc,.docx,.xls,.xlsx" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.85rem; background-color: #fff;" />
+            <input type="date" name="tanggal_pengumuman" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.85rem; color: #334155;" />
           </div>
 
-          
-          <button type="submit" style="padding: 10px; background-color: #4f46e5; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">Upload & Register Asset</button>
+          <textarea name="isi_pengumuman" rows="4" placeholder="Tulis paragraf lengkap berita workshop, seminar, atau pengumuman..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; font-family: inherit; resize: vertical;"></textarea>
+
+          <input type="file" name="gambar_pengumuman" accept="image/jpeg,image/png,image/webp" style="padding: 8px; border: 1px dashed #cbd5e1; border-radius: 6px; font-size: 0.82rem; background-color: #f8fafc;" />
+
+          <button type="submit" style="padding: 11px; background-color: #10b981; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">
+            🚀 Terbitkan Berita / Pengumuman
+          </button>
         </form>
       </div>
 
-
-      <!-- CARD C: E-JOURNAL RESEARCH ARCHIVER -->
-      <div style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.02);">
+      <!-- CARD C: E-JOURNAL RESEARCH ARCHIVER (ADMIN & DOSEN) -->
+      <div id="section-journal" style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
         <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">📖 Index Academic E-Journal</h3>
         <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: flex; flex-direction: column; gap: 12px;">
           <input type="hidden" name="form_type" value="tambah_jurnal" />
           <input type="text" name="judul_jurnal" placeholder="Full Research Article Title..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-          <input type="text" name="penulis_jurnal" placeholder="Author Name (e.g. Dr. Ahmad Fauzi)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-          <!-- 🌟 BUNGKUS DUA INPUT INI SAJA BIAR BERJEJER SAMPINGAN DENGAN AMAN -->
+          <input type="text" name="penulis_jurnal" value={!isAdmin ? currentUser.nama : ""} placeholder="Author Name (e.g. Dr. Ahmad Fauzi)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
           <div style="display: flex; gap: 10px; width: 100%;">
-            <input type="text" name="volume_jurnal" placeholder="Volume Specification Name..." required style="flex: 1.2; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-            <input type="text" name="status_jurnal" placeholder="Score Rating (e.g. Sinta 4)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; flex: 1;" />
+            <input type="text" name="volume_jurnal" placeholder="Volume (e.g. Vol 4 No 1)" required style="flex: 1.2; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
+            <input type="text" name="status_jurnal" placeholder="Score (e.g. Sinta 4)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; flex: 1;" />
           </div>
-
           <input type="text" name="url_jurnal" placeholder="Direct OJS Full-Text Document Link..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;" />
-          <button type="submit" style="padding: 10px; background-color: #0d9488; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">Index Journal Document</button>
+          <button type="submit" style="padding: 11px; background-color: #0d9488; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">Index Journal Document</button>
         </form>
       </div>
 
     </div>
 
-    <!-- ==================== PART 2-B: DATABASES REAL-TIME VIEWS TABLES ==================== -->
-    
-    <!-- TABLE 1: ANNOUNCEMENTS MANAGEMENT -->
+    <!-- ==================== TABEL DAFTAR BERITA & PENGUMUMAN ==================== -->
     <div id="section-broadcast" style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; overflow-x: auto;">
-      <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">⚔️ Manage Announcements Data</h3>
-      <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; min-width: 500px;">
+      <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">⚔️ Daftar Berita & Pengumuman Kampus</h3>
+      <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; min-width: 600px;">
         <thead>
           <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
-            <th style="padding: 10px;">Title</th>
-            <th style="padding: 10px; width: 120px;">Category</th>
-            <th style="padding: 10px; text-align: center; width: 80px;">Action</th>
+            <th style="padding: 10px;">Judul & Penulis</th>
+            <th style="padding: 10px; width: 130px;">Kategori</th>
+            <th style="padding: 10px; width: 180px;">Waktu Tayang</th>
+            <th style="padding: 10px; text-align: center; width: 120px;">Aksi</th>
           </tr>
         </thead>
         <tbody>
           {pengumumanRows.map((row) => (
             <tr style="border-bottom: 1px solid #f1f5f9;">
-              <td style="padding: 12px; font-weight: 600; color: #1e293b; line-height: 1.4;">{row.judul}</td>
-              <td style="padding: 12px; color: #64748b;"><span style="background-color:#f1f5f9; padding:2px 6px; border-radius:4px; font-size:0.75rem; font-weight:600;">{row.tipe}</span></td>
+              <td style="padding: 12px;">
+                <div style="font-weight: 700; color: #1e293b;">{row.judul}</div>
+                <div style="font-size: 0.78rem; color: #64748b;">✍️ Penulis: <strong>{row.penulis || 'Admin Kampus'}</strong></div>
+              </td>
+              <td style="padding: 12px;"><span style="background-color:#f1f5f9; padding:3px 8px; border-radius:4px; font-size:0.75rem; font-weight:700;">{row.tipe}</span></td>
+              <td style="padding: 12px; font-size: 0.8rem; color: #475569;">{row.tanggal}</td>
               <td style="padding: 12px; text-align: center;">
-                <form method="POST" action="/admin/dashboard" style="margin: 0;">
-                  <input type="hidden" name="form_type" value="hapus_pengumuman" />
-                  <input type="hidden" name="id_pengumuman" value={row.id} />
-                  <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
-                </form>
+                {(isAdmin || row.user_id === currentUser.userId) ? (
+                  <form method="POST" action="/admin/dashboard" style="margin: 0;">
+                    <input type="hidden" name="form_type" value="hapus_pengumuman" />
+                    <input type="hidden" name="id_pengumuman" value={row.id} />
+                    <button type="submit" style="padding: 5px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
+                  </form>
+                ) : (
+                  <span style="font-size: 0.75rem; color: #94a3b8; font-style: italic;">🔒 Milik Dosen Lain</span>
+                )}
               </td>
             </tr>
           ))}
@@ -449,46 +535,15 @@ if (db) {
       </table>
     </div>
 
-    <!-- TABLE 2: [UNDUHAN MANAGE] Manage Downloadable Documents Assets -->
-    <div id="section-download" style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; overflow-x: auto;">
-      <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">⚔️ Manage Downloadable Documents Assets</h3>
-      <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; min-width: 600px;">
-        <thead>
-          <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
-            <th style="padding: 10px;">Document File Name</th>
-            <th style="padding: 10px; width: 120px;">Category</th>
-            <th style="padding: 10px; text-align: center; width: 140px;">Format / Size</th>
-            <th style="padding: 10px; text-align: center; width: 80px;">Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          {unduhanRows.map((file) => (
-            <tr style="border-bottom: 1px solid #f1f5f9;">
-              <td style="padding: 12px; font-weight: 600; color: #1e293b; line-height: 1.4;">{file.nama}</td>
-              <td style="padding: 12px; color: #64748b;"><span style="background-color:#f1f5f9; padding:2px 6px; border-radius:4px; font-size:0.75rem; font-weight:600;">📁 {file.kategori}</span></td>
-              <td style="padding: 12px; text-align: center; color: #475569;"><strong style="color:#0284c7;">{file.format}</strong> ({file.ukuran})</td>
-              <td style="padding: 12px; text-align: center;">
-                <form method="POST" style="margin: 0;">
-                  <input type="hidden" name="form_type" value="hapus_unduhan" />
-                  <input type="hidden" name="id_unduhan" value={file.id} />
-                  <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
-                </form>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-
-    <!-- TABLE 3: LIVE JOURNAL INDEX RECORDS MANAGEMENT -->
-    <div id="section-journal" style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; overflow-x: auto;">
+    <!-- ==================== TABEL DAFTAR E-JOURNAL ==================== -->
+    <div style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; overflow-x: auto;">
       <h3 style="margin: 0 0 16px 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">⚔️ Manage E-Journal Index Archives</h3>
       <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; min-width: 600px;">
         <thead>
           <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
             <th style="padding: 10px;">Research Paper Title & Metadata</th>
             <th style="padding: 10px; width: 140px;">Rank Score Status</th>
-            <th style="padding: 10px; text-align: center; width: 80px;">Action</th>
+            <th style="padding: 10px; text-align: center; width: 120px;">Action</th>
           </tr>
         </thead>
         <tbody>
@@ -499,17 +554,17 @@ if (db) {
                 <div style="font-size: 0.8rem; color: #475569;">✍️ Author: <strong>{journal.penulis}</strong></div>
                 <div style="font-size: 0.78rem; color: #0d9488; font-style: italic; margin-top: 2px;">📖 {journal.vol}</div>
               </td>
-              <td style="padding: 16px 12px; vertical-align: middle;">
-                <span style="background-color: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; padding: 4px 8px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase;">
-                  🛡️ {journal.status}
-                </span>
-              </td>
-              <td style="padding: 16px 12px; text-align: center; vertical-align: middle;">
-                <form method="POST" style="margin: 0;">
-                  <input type="hidden" name="form_type" value="hapus_jurnal" />
-                  <input type="hidden" name="id_jurnal" value={journal.id} />
-                  <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
-                </form>
+              <td style="padding: 16px 12px;"><span style="background-color: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; padding: 4px 8px; border-radius: 6px; font-size: 0.75rem; font-weight: 700;">🛡️ {journal.status}</span></td>
+              <td style="padding: 16px 12px; text-align: center;">
+                {(isAdmin || journal.user_id === currentUser.userId) ? (
+                  <form method="POST" action="/admin/dashboard" style="margin: 0;">
+                    <input type="hidden" name="form_type" value="hapus_jurnal" />
+                    <input type="hidden" name="id_jurnal" value={journal.id} />
+                    <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
+                  </form>
+                ) : (
+                  <span style="font-size: 0.75rem; color: #94a3b8; font-style: italic;">🔒 Milik Dosen Lain</span>
+                )}
               </td>
             </tr>
           ))}
@@ -517,218 +572,248 @@ if (db) {
       </table>
     </div>
 
-    <!-- TABEL MANAGEMENT GALERI FOTO -->
-    <div id="section-gallery" style="background-color: #ffffff; padding: 24px; border-radius: 12px; border: 1px solid #e2e8f0; margin-top: 24px;">
-    <h3 style="margin: 0 0 16px 0; font-size: 1.1rem; color: #0f172a;">⚔️ Manage Photo Gallery Index</h3>
-
-    <!-- tanggal 27/juli/2026 ada request buat merge input ke dalam box tabel galeri photo======================================================== -->
-    <!-- 📸 FORMULIR UPLOAD ARSIP FOTO ASLI (CHOOSE FILE BINARY)  -->
-    <!-- ======================================================== -->
-    <div style="background-color: #f8fafc; padding: 28px; border-radius: 14px; border: 2px dashed #cbd5e1; display: flex; flex-direction: column; gap: 16px; margin-top: 12px;">
-      <div>
-        <h3 style="margin: 0 0 4px 0; font-size: 1.15rem; color: #0f172a; display: flex; align-items: center; gap: 8px;">
-          📁 Formulir Upload Arsip Foto Internal Kampus
-        </h3>
-        <p style="margin: 0; color: #64748b; font-size: 0.85rem; font-weight: 500;">
-          Pilih berkas dokumen foto asli (.jpg/.png) langsung dari penyimpanan lokal komputer/HP untuk diterbitkan ke cloud server.
-        </p>
-      </div>
-
-      <!-- Form menggunakan enctype multipart/form-data untuk menangkap file binary -->
-      <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px;">
-        <input type="hidden" name="form_type" value="upload_file_galeri" />
-        
-        <!-- Kolom Pilih Berkas Gambar -->
-        <div style="flex: 1; min-width: 250px; display: flex; flex-direction: column; gap: 6px;">
-          <label style="font-size: 0.8rem; font-weight: 700; color: #475569;">Select Documentation File Images:</label>
-          <input 
-            type="file" 
-            name="berkas_foto" 
-            accept="image/*" 
-            required 
-            style="padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background-color: #ffffff; width: 100%; box-sizing: border-box;" 
-          />
-        </div>
-
-        <!-- Kolom Input Teks Deskripsi Kegiatan -->
-        <div style="flex: 1.5; min-width: 300px; display: flex; flex-direction: column; gap: 6px;">
-          <label style="font-size: 0.8rem; font-weight: 700; color: #475569;">Short Photo Description Activity:</label>
-          <input 
-            type="text" 
-            name="deskripsi_foto" 
-            placeholder="Contoh: Kegiatan Orientasi Mahasiswa Baru Tahun Akademik 2026..." 
-            required 
-            style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; width: 100%; box-sizing: border-box;" 
-          />
-        </div>
-
-        <!-- Tombol Aksi Eksekusi Upload -->
-        <button 
-          type="submit" 
-          style="padding: 11px 24px; background-color: #10b981; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 6px; height: 41px;"
-        >
-          🚀 Unggah ke Server Cloud
-        </button>
-      </form>
-    </div>
-    <div style="overflow-x: auto;">
-        <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem;">
-          <thead>
-            <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
-              <th style="padding: 10px;">ID Row</th>
-              <th style="padding: 10px;">Preview Image</th>
-              <th style="padding: 10px;">Description Activity</th>
-              <th style="padding: 10px; text-align: center; width: 80px;">Action</th>
-            </tr>
-          </thead>
-
-          <tbody>
-            {listGaleri.map((g) => (
-            <tr style="border-bottom: 1px solid #f1f5f9;">
-                <td style="padding: 12px; font-weight: bold; color: #64748b;">#{g.id}</td>
-                <td style="padding: 12px;"><img src={g.url} style="width: 60px; height: 45px; object-fit: cover; border-radius: 4px;" alt="" /></td>
-                <td style="padding: 12px; font-weight: 600; color: #0f172a;">{g.deskripsi}</td>
-                <td style="padding: 12px; text-align: center;">
-                <form method="POST" style="margin: 0;">
-                    <input type="hidden" name="form_type" value="hapus_galeri" />
-                    <input type="hidden" name="hapus_foto_id" value={g.id} />
-                    <button type="submit" target="_blank" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px;  font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>                    </form>
-                </td>
-            </tr>
-            ))}
-        </tbody>
-        </table>
-    </div>
-    </div>
-
-
-    {/* ========================================================================= */}
-    {/* ⚔️ TABEL MONITORING: MANAGE ACTIVE BROCHURE ASSET (ANTI-CACHED) */}
-    {/* ========================================================================= */}
-    <div id="section-brosur" style="background-color: #ffffff; padding: 24px; border-radius: 14px; border: 1px solid #e2e8f0; box-shadow: 0 1px 3px rgba(0,0,0,0.05); display: flex; flex-direction: column; gap: 14px; margin-top: 14px; margin-bottom: 24px;">
-      <h3 style="margin: 0; font-size: 1.1rem; color: #1e293b; display: flex; align-items: center; gap: 6px; font-weight: 700;">
-        ⚔️ Manage Active Brochure Asset
-      </h3>
-
-
-    {/* ========================================================================= */}
-    {/* 🟢 FORM HIJAU PMB: MANAJEMEN BROSUR UTAMA (VERSI UPGRADE VERTICAL ANTI-LUBER) */}
-    {/* ========================================================================= */}
-    <div style="background-color: #f0fdf4; padding: 24px; border-radius: 14px; border: 2px solid #bbf7d0; box-shadow: 0 1px 3px rgba(0,0,0,0.02); display: flex; flex-direction: column; gap: 16px; width: 100%; box-sizing: border-box; margin-bottom: 14px;">
-      <div>
-        <h3 style="margin: 0 0 4px 0; font-size: 1.15rem; color: #166534; display: flex; align-items: center; gap: 8px; font-weight: 700;">
-          📄 Pintu Manajemen Brosur Utama PMB STIT YA'MAL
-        </h3>
-        <p style="margin: 0; color: #15803d; font-size: 0.85rem; font-weight: 500; opacity: 0.9;">
-          Unggah berkas brosur resmi (PDF/Gambar). Sistem otomatis memproses pembaruan halaman depan publik secara real-time.
-        </p>
-      </div>
-
-      <form id="form-brosur-pmb" method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="margin: 0; display: flex; flex-direction: column; gap: 16px; width: 100%;">
-        <input type="hidden" name="form_type" value="update_brosur_pmb" />
-        
-        {/* 🌟 KUNCI RAHASIA: Mengubah susunan menjadi full-width vertikal ke bawah agar ruang teks melesat longgar */}
-        <div style="display: flex; flex-direction: column; gap: 14px; width: 100%; box-sizing: border-box;">
-          
-          {/* Baris Atas: Input File Berkas (Full-Width) */}
-          <div style="display: flex; flex-direction: column; gap: 6px; width: 100%;">
-            <label style="font-size: 0.82rem; font-weight: 700; color: #1e293b;">Pilih Berkas Brosur (PDF, JPEG, JPG, PNG, WEBP):</label>
-            <div style="width: 100%; background-color: #ffffff; border: 1px solid #bbf7d0; border-radius: 6px; padding: 8px 12px; box-sizing: border-box; min-height: 42px; display: flex; align-items: center;">
-              <input 
-                type="file" 
-                id="file-brosur-pmb"
-                name="berkas_brosur_utama" 
-                accept=".pdf,.jpg,.jpeg,.png,.webp" 
-                required 
-                style="font-size: 0.85rem; color: #475569; width: 100%; cursor: pointer;" 
-                onchange="
-                  const file = this.files;
-                  if (file) {
-                    const maxSize = 1.5 * 1024 * 1024;
-                    if (file.size > maxSize) {
-                      alert('Peringatan Sistem: Berkas gagal diproses karena ukuran dokumen yang Anda pilih (' + (file.size / (1024 * 1024)).toFixed(2) + ' MB) telah melampaui alokasi penyimpanan yang ditentukan untuk optimalisasi pangkalan data. Mohon lakukan kompresi ukuran berkas terlebih dahulu atau pilih dokumen lain.');
-                      this.value = '';
-                    }
-                  }
-                "
-              />
-            </div>
-          </div>
-
-          {/* Baris Tengah: Input Label Teks (Full-Width) */}
-          <div style="display: flex; flex-direction: column; gap: 6px; width: 100%;">
-            <label style="font-size: 0.82rem; font-weight: 700; color: #1e293b;">Label Informasi Publikasi Brosur:</label>
-            <input 
-              type="text" 
-              name="label_brosur_pmb" 
-              placeholder="Contoh: Brosur Resmi Penerimaan Mahasiswa Baru TA 2026/2027" 
-              required 
-              style="padding: 11px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.88rem; width: 100%; box-sizing: border-box; background-color: #ffffff; min-height: 42px;" 
-            />
-          </div>
-        </div>
-
-        {/* Baris Tombol Aksi Paling Bawah */}
-        <div style="width: 100%; box-sizing: border-box; margin-top: 4px;">
-          <button 
-            type="submit" 
-            style="padding: 12px 24px; background-color: #059669; color: white; border: none; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 0.9rem; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; width: 100%; transition: background-color 0.15s;"
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#047857'}
-            onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#059669'}
-          >
-            🔄 Sinkronisasikan Brosur PMB Utama
-          </button>
-        </div>
-      </form>
-    </div>
-      
-      <div style="overflow-x: auto; width: 100%;">
-        <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem;">
-          <thead>
-            <tr style="border-bottom: 2px solid #cbd5e1; color: #475569; font-weight: 700;">
-              <th style="padding: 10px 8px;">Brochure Title / Label</th>
-              <th style="padding: 10px 8px; width: 100px; text-align: center;">Format</th>
-              <th style="padding: 10px 8px; width: 120px; text-align: center;">Size</th>
-              <th style="padding: 10px 8px; width: 100px; text-align: center;">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {daftarBrosurAdmin.length === 0 ? (
-              <tr style="border-bottom: 1px solid #f1f5f9;">
-                <td colspan="4" style="padding: 16px 8px; color: #94a3b8; text-align: center; font-style: italic;">
-                  Belum ada aset brosur aktif yang tersinkronisasi di halaman depan.
-                </td>
+    {isAdmin && (
+      <>
+        <!-- PANEL MANAJEMEN AKUN DOSEN (KHUSUS ADMIN) -->
+        <div id="section-users" style="padding: 24px; border: 1px solid #cbd5e1; border-radius: 12px; background-color: #f8fafc; display: flex; flex-direction: column; gap: 16px;">
+          <h3 style="margin: 0; color: #0f172a; font-size: 1.15rem; font-weight: 800;">👥 Manajemen Akun Dosen & Staf</h3>
+          <form method="POST" action="/admin/dashboard" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px;">
+            <input type="hidden" name="form_type" value="tambah_user" />
+            <input type="text" name="nama_user" placeholder="Nama & Gelar Dosen..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px;" />
+            <input type="text" name="username_user" placeholder="Username / NIDN..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px;" />
+            <input type="text" name="password_user" placeholder="Password Awal..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px;" />
+            <select name="role_user" style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff;">
+              <option value="dosen">Role: Dosen</option>
+              <option value="admin">Role: Admin</option>
+            </select>
+            <button type="submit" style="padding: 10px; background-color: #0f172a; color: white; border: none; border-radius: 6px; font-weight: 700; cursor: pointer;">+ Tambah Akun</button>
+          </form>
+          <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; background: #fff;">
+            <thead>
+              <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f1f5f9;">
+                <th style="padding: 10px;">Nama</th>
+                <th style="padding: 10px;">Username/NIDN</th>
+                <th style="padding: 10px;">Role</th>
+                <th style="padding: 10px; text-align: center;">Aksi</th>
               </tr>
-            ) : (
-              daftarBrosurAdmin.map((brosur: any) => (
-                <tr style="border-bottom: 1px solid #f1f5f9; transition: background-color 0.15s;" onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#f8fafc'} onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}>
-                  <td style="padding: 12px 8px; color: #1e293b; font-weight: 600; max-width: 300px; word-break: break-word;">
-                    {brosur.label}
-                  </td>
-                  <td style="padding: 12px 8px; text-align: center; color: #475569; font-weight: 700;">
-                    <span style="background-color: #f1f5f9; padding: 3px 8px; border-radius: 4px; font-size: 0.8rem;">
-                      {brosur.format}
-                    </span>
-                  </td>
-                  <td style="padding: 12px 8px; text-align: center; color: #64748b; font-size: 0.85rem;">
-                    {brosur.ukuran}
-                  </td>
-                  <td style="padding: 12px 8px; text-align: center;">
-                    <form method="POST" style="margin: 0; display: inline;">
-                      <input type="hidden" name="form_type" value="hapus_brosur_pmb" />
-                      <input type="hidden" name="id_brosur" value={brosur.id} />
-                      <button type="submit" style="background: none; border: none; color: #ef4444; font-weight: 700; font-size: 0.85rem; cursor: pointer; padding: 4px 8px; border-radius: 4px; transition: all 0.15s;" onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#fee2e2'} onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}>
-                        Delete
-                      </button>
-                    </form>
+            </thead>
+            <tbody>
+              {daftarUsers.map((u) => (
+                <tr style="border-bottom: 1px solid #f1f5f9;">
+                  <td style="padding: 10px; font-weight: 700;">{u.nama}</td>
+                  <td style="padding: 10px;">{u.username}</td>
+                  <td style="padding: 10px; text-transform: uppercase; font-size: 0.75rem; font-weight: 700;">{u.role}</td>
+                  <td style="padding: 10px; text-align: center;">
+                    {u.id !== 1 ? (
+                      <form method="POST" action="/admin/dashboard" style="margin: 0;">
+                        <input type="hidden" name="form_type" value="hapus_user" />
+                        <input type="hidden" name="id_user" value={u.id} />
+                        <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.78rem;">Hapus</button>
+                      </form>
+                    ) : <span style="font-size: 0.75rem; color: #94a3b8;">Utama</span>}
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+                <!-- KARTU DOKUMEN UNDUHAN (FORM + TABEL MENYATU) -->
+        <div id="section-download" style="padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; display: flex; flex-direction: column; gap: 18px;">
+          <h3 style="margin: 0; color: #0f172a; font-size: 1.1rem; font-weight: 700;">📦 Manage Downloadable Documents Assets</h3>
+
+          <div style="background-color: #f8fafc; padding: 18px; border-radius: 10px; border: 1px solid #e2e8f0;">
+            <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px;">
+              <input type="hidden" name="form_type" value="tambah_unduhan" />
+              <input type="text" name="nama_file" placeholder="File Name (e.g. Formulir Skripsi)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background: #fff;" />
+              <select name="kategori_file" style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background-color: #fff;">
+                <option value="Akademik">Akademik</option>
+                <option value="Skripsi">Skripsi</option>
+                <option value="Panduan">Panduan</option>
+                <option value="Beasiswa">Beasiswa</option>
+              </select>
+              <input type="text" name="format_file" placeholder="Format (PDF, DOCX)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background: #fff;" />
+              <input type="text" name="ukuran_file" placeholder="Size (1.2 MB)" required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem; background: #fff;" />
+              <input type="file" name="berkas_file" accept=".pdf,.doc,.docx,.xls,.xlsx" required style="padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.85rem; background-color: #fff;" />
+              <button type="submit" style="padding: 10px; background-color: #4f46e5; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">Upload & Register</button>
+            </form>
+          </div>
+
+          <div style="overflow-x: auto;">
+            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; min-width: 600px;">
+              <thead>
+                <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
+                  <th style="padding: 10px;">Document File Name</th>
+                  <th style="padding: 10px; width: 120px;">Category</th>
+                  <th style="padding: 10px; text-align: center; width: 140px;">Format / Size</th>
+                  <th style="padding: 10px; text-align: center; width: 80px;">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {unduhanRows.map((file) => (
+                  <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <td style="padding: 12px; font-weight: 600; color: #1e293b;">{file.nama}</td>
+                    <td style="padding: 12px;">📁 {file.kategori}</td>
+                    <td style="padding: 12px; text-align: center;"><strong>{file.format}</strong> ({file.ukuran})</td>
+                    <td style="padding: 12px; text-align: center;">
+                      <form method="POST" style="margin: 0;">
+                        <input type="hidden" name="form_type" value="hapus_unduhan" />
+                        <input type="hidden" name="id_unduhan" value={file.id} />
+                        <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+    
+        <!-- GALERI FOTO -->
+        <div id="section-gallery" style="background-color: #ffffff; padding: 24px; border-radius: 12px; border: 1px solid #e2e8f0;">
+          <h3 style="margin: 0 0 16px 0; font-size: 1.1rem; color: #0f172a;">⚔️ Manage Photo Gallery Index</h3>
+          <div style="background-color: #f8fafc; padding: 24px; border-radius: 14px; border: 2px dashed #cbd5e1; margin-bottom: 16px;">
+            <form method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px;">
+              <input type="hidden" name="form_type" value="upload_file_galeri" />
+              <div style="flex: 1; min-width: 250px; display: flex; flex-direction: column; gap: 6px;">
+                <label style="font-size: 0.8rem; font-weight: 700; color: #475569;">Select Documentation File Images:</label>
+                <input type="file" name="berkas_foto" accept="image/*" required style="padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff; width: 100%;" />
+              </div>
+              <div style="flex: 1.5; min-width: 300px; display: flex; flex-direction: column; gap: 6px;">
+                <label style="font-size: 0.8rem; font-weight: 700; color: #475569;">Short Photo Description Activity:</label>
+                <input type="text" name="deskripsi_foto" placeholder="Contoh: Kegiatan Orientasi Mahasiswa Baru..." required style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; width: 100%;" />
+              </div>
+              <button type="submit" style="padding: 11px 24px; background-color: #10b981; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; height: 41px;">🚀 Unggah ke Server Cloud</button>
+            </form>
+          </div>
+          <div style="overflow-x: auto;">
+            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem;">
+              <thead>
+                <tr style="border-bottom: 2px solid #e2e8f0; background-color: #f8fafc;">
+                  <th style="padding: 10px;">ID</th>
+                  <th style="padding: 10px;">Preview</th>
+                  <th style="padding: 10px;">Description</th>
+                  <th style="padding: 10px; text-align: center; width: 80px;">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {listGaleri.map((g) => (
+                  <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <td style="padding: 12px; font-weight: bold; color: #64748b;">#{g.id}</td>
+                    <td style="padding: 12px;"><img src={g.url} style="width: 60px; height: 45px; object-fit: cover; border-radius: 4px;" alt="" /></td>
+                    <td style="padding: 12px; font-weight: 600; color: #0f172a;">{g.deskripsi}</td>
+                    <td style="padding: 12px; text-align: center;">
+                      <form method="POST" style="margin: 0;">
+                        <input type="hidden" name="form_type" value="hapus_galeri" />
+                        <input type="hidden" name="hapus_foto_id" value={g.id} />
+                        <button type="submit" style="padding: 4px 10px; background-color: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 0.8rem;">Delete</button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- BROSUR PMB -->
+        <div id="section-brosur" style="background-color: #ffffff; padding: 24px; border-radius: 14px; border: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 14px;">
+          <h3 style="margin: 0; font-size: 1.1rem; color: #1e293b; font-weight: 700;">⚔️ Manage Active Brochure Asset</h3>
+          <div style="background-color: #f0fdf4; padding: 24px; border-radius: 14px; border: 2px solid #bbf7d0;">
+            <form id="form-brosur-pmb" method="POST" action="/admin/dashboard" enctype="multipart/form-data" style="margin: 0; display: flex; flex-direction: column; gap: 14px;">
+              <input type="hidden" name="form_type" value="update_brosur_pmb" />
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <label style="font-size: 0.82rem; font-weight: 700; color: #1e293b;">Pilih Berkas Brosur (PDF, JPEG, JPG, PNG, WEBP):</label>
+                <input type="file" id="file-brosur-pmb" name="berkas_brosur_utama" accept=".pdf,.jpg,.jpeg,.png,.webp" required style="font-size: 0.85rem; color: #475569; background: #fff; padding: 8px; border: 1px solid #bbf7d0; border-radius: 6px;" />
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <label style="font-size: 0.82rem; font-weight: 700; color: #1e293b;">Label Informasi Publikasi Brosur:</label>
+                <input type="text" name="label_brosur_pmb" placeholder="Contoh: Brosur Resmi Penerimaan Mahasiswa Baru TA 2026/2027" required style="padding: 11px 12px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff;" />
+              </div>
+              <button type="submit" style="padding: 12px 24px; background-color: #059669; color: white; border: none; border-radius: 6px; font-weight: 700; cursor: pointer;">🔄 Sinkronisasikan Brosur PMB Utama</button>
+            </form>
+          </div>
+          <div style="overflow-x: auto;">
+            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem;">
+              <thead>
+                <tr style="border-bottom: 2px solid #cbd5e1; color: #475569; font-weight: 700;">
+                  <th style="padding: 10px 8px;">Brochure Title / Label</th>
+                  <th style="padding: 10px 8px; width: 100px; text-align: center;">Format</th>
+                  <th style="padding: 10px 8px; width: 120px; text-align: center;">Size</th>
+                  <th style="padding: 10px 8px; width: 100px; text-align: center;">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {daftarBrosurAdmin.map((brosur: any) => (
+                  <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <td style="padding: 12px 8px; color: #1e293b; font-weight: 600;">{brosur.label}</td>
+                    <td style="padding: 12px 8px; text-align: center;"><span style="background-color: #f1f5f9; padding: 3px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: 700;">{brosur.format}</span></td>
+                    <td style="padding: 12px 8px; text-align: center; color: #64748b;">{brosur.ukuran}</td>
+                    <td style="padding: 12px 8px; text-align: center;">
+                      <form method="POST" style="margin: 0;">
+                        <input type="hidden" name="form_type" value="hapus_brosur_pmb" />
+                        <input type="hidden" name="id_brosur" value={brosur.id} />
+                        <button type="submit" style="background: none; border: none; color: #ef4444; font-weight: 700; font-size: 0.85rem; cursor: pointer;">Delete</button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- ==================== PANEL AUDIT TRAIL (KHUSUS ADMIN) ==================== -->
+        <div id="section-audit" style="background-color: #0f172a; color: #f8fafc; padding: 24px; border-radius: 14px; display: flex; flex-direction: column; gap: 14px;">
+          <div>
+            <h3 style="margin: 0 0 4px 0; font-size: 1.1rem; font-weight: 800; color: #38bdf8;">🛡️ Audit Trail & Jejak Aktivitas (50 Terakhir)</h3>
+            <p style="margin: 0; font-size: 0.82rem; color: #94a3b8;">Rekaman otomatis seluruh aktivitas publikasi dan penghapusan berita/jurnal beserta arsip naskah teksnya.</p>
+          </div>
+
+          <div style="overflow-x: auto; background: #1e293b; border-radius: 10px; border: 1px solid #334155;">
+            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.85rem; min-width: 650px;">
+              <thead>
+                <tr style="border-bottom: 1px solid #334155; color: #94a3b8; background: #0f172a;">
+                  <th style="padding: 10px 12px;">Waktu</th>
+                  <th style="padding: 10px 12px;">Pelaku</th>
+                  <th style="padding: 10px 12px;">Aksi</th>
+                  <th style="padding: 10px 12px;">Judul & Arsip Isi Teks</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditLogs.map((log) => (
+                  <tr style="border-bottom: 1px solid #334155; vertical-align: top;">
+                    <td style="padding: 10px 12px; color: #cbd5e1; white-space: nowrap; font-size: 0.78rem;">{log.waktu}</td>
+                    <td style="padding: 10px 12px;">
+                      <div style="font-weight: 700; color: #f8fafc;">{log.pelaku}</div>
+                      <span style="font-size: 0.7rem; text-transform: uppercase; color: #38bdf8;">{log.role}</span>
+                    </td>
+                    <td style="padding: 10px 12px;">
+                      <span style={`padding: 3px 8px; border-radius: 4px; font-size: 0.72rem; font-weight: 800; background: ${log.aksi === 'PUBLISH' ? 'rgba(16,185,129,0.2)' : 'rgba(244,63,94,0.2)'}; color: ${log.aksi === 'PUBLISH' ? '#34d399' : '#fb7185'};`}>
+                        {log.aksi}
+                      </span>
+                      <div style="font-size: 0.72rem; color: #94a3b8; margin-top: 4px;">{log.modul}</div>
+                    </td>
+                    <td style="padding: 10px 12px;">
+                      <div style="font-weight: 700; color: #f8fafc; margin-bottom: 4px;">{log.judul}</div>
+                      {log.isi_teks && (
+                        <details style="font-size: 0.78rem; color: #cbd5e1; cursor: pointer;">
+                          <summary style="color: #38bdf8; font-weight: 600;">Lihat arsip naskah teks</summary>
+                          <div style="margin-top: 6px; padding: 8px; background: #0f172a; border-radius: 6px; white-space: pre-wrap; line-height: 1.5;">
+                            {log.isi_teks}
+                          </div>
+                        </details>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </>
+    )}
 
   </main>
 </Layout>
