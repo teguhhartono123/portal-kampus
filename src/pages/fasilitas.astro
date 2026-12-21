@@ -46,11 +46,25 @@ const getIkonKategori = (kat: string) => {
 
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 24px;">
       {daftarFasilitas.map((item) => (
-        <div style="border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; background-color: #ffffff; box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.04); display: flex; flex-direction: column;">
+        <div 
+          onclick={item.gambar ? `bukaLightboxFasilitas('${item.gambar}', '${item.nama.replace(/'/g, "\\'")}', '${item.deskripsi.replace(/'/g, "\\'")}')` : undefined}
+          style={`border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; background-color: #ffffff; box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.04); display: flex; flex-direction: column; transition: transform 0.2s; ${item.gambar ? 'cursor: pointer;' : ''}`}
+        >
           
           <div style="width: 100%; height: 190px; background: linear-gradient(135deg, #0f172a 0%, #0d9488 100%); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden;">
             {item.gambar ? (
-              <img src={item.gambar} alt={item.nama} style="width: 100%; height: 100%; object-fit: cover; position: absolute; inset: 0; z-index: 2;" />
+              <>
+                <img 
+                  src={item.gambar} 
+                  alt={item.nama} 
+                  style="width: 100%; height: 100%; object-fit: cover; position: absolute; inset: 0; z-index: 2; transition: transform 0.3s;" 
+                  onmouseover="this.style.transform='scale(1.05)'"
+                  onmouseout="this.style.transform='scale(1)'"
+                />
+                <span style="position: absolute; bottom: 10px; right: 10px; z-index: 3; background: rgba(15, 23, 42, 0.72); color: #ffffff; font-size: 0.7rem; font-weight: 700; padding: 3px 8px; border-radius: 6px; pointer-events: none;">
+                  🔍 Klik perbesar
+                </span>
+              </>
             ) : (
               <div style="font-size: 3.4rem; z-index: 1; filter: drop-shadow(0 4px 6px rgba(0,0,0,0.25));">
                 {getIkonKategori(item.kategori)}
@@ -73,6 +87,49 @@ const getIkonKategori = (kat: string) => {
       ))}
     </div>
 
+    <!-- MODAL POP-UP LIGHTBOX FASILITAS -->
+    <div 
+      id="lightboxFasilitasModal" 
+      onclick="tutupLightboxFasilitas()"
+      style="display: none; position: fixed; z-index: 9999; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(15, 23, 42, 0.92); align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; backdrop-filter: blur(4px);"
+    >
+      <span style="position: absolute; top: 20px; right: 25px; color: #ffffff; font-size: 35px; font-weight: bold; cursor: pointer; user-select: none;">&times;</span>
+      <div onclick="event.stopPropagation()" style="max-width: 900px; width: 100%; display: flex; flex-direction: column; gap: 12px; text-align: center;">
+        <img id="lightboxFasilitasImg" src="" alt="" style="max-height: 72vh; width: auto; max-width: 100%; border-radius: 12px; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5); object-fit: contain; margin: 0 auto;" />
+        <h3 id="lightboxFasilitasTitle" style="color: #ffffff; font-size: 1.25rem; margin: 0; font-weight: 800;"></h3>
+        <p id="lightboxFasilitasDesc" style="color: #cbd5e1; font-size: 0.95rem; line-height: 1.5; margin: 0 auto; max-width: 680px;"></p>
+      </div>
+    </div>
+
   </main>
   <Footer />
 </Layout>
+
+<script is:inline>
+  function bukaLightboxFasilitas(url, nama, deskripsi) {
+    const modal = document.getElementById("lightboxFasilitasModal");
+    const img = document.getElementById("lightboxFasilitasImg");
+    const title = document.getElementById("lightboxFasilitasTitle");
+    const desc = document.getElementById("lightboxFasilitasDesc");
+    
+    if (modal && img && title && desc) {
+      img.src = url;
+      title.textContent = nama;
+      desc.textContent = deskripsi;
+      modal.style.display = "flex";
+      document.body.style.overflow = "hidden";
+    }
+  }
+
+  function tutupLightboxFasilitas() {
+    const modal = document.getElementById("lightboxFasilitasModal");
+    if (modal) {
+      modal.style.display = "none";
+      document.body.style.overflow = "auto";
+    }
+  }
+
+  document.addEventListener("keydown", function(e) {
+    if (e.key === "Escape") tutupLightboxFasilitas();
+  });
+</script>
